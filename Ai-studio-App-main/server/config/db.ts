@@ -2,11 +2,15 @@ import { Pool } from 'pg';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import dotenv from 'dotenv';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Build connection from individual env vars (avoids URL-encoding issues)
+// Ensure env is loaded (in case this module is imported before index.ts loads dotenv)
+dotenv.config({ path: path.resolve(__dirname, '../.env'), override: true });
+
+// Build connection from individual env vars
 const pool = new Pool({
   host: process.env.DB_HOST || 'localhost',
   port: parseInt(process.env.DB_PORT || '5432'),

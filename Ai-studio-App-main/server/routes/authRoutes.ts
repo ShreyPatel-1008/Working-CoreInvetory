@@ -1,19 +1,14 @@
 import { Router } from 'express';
-import { register, login, getProfile, forgotPassword } from '../controllers/authController.js';
-import { authMiddleware } from '../middleware/authMiddleware.js';
+import { signup, login, forgotPassword, verifyOtp, resetPassword, getMe } from '../controllers/authController.js';
+import { authMiddleware } from '../middleware/auth.js';
 
 const router = Router();
 
-// ============================================
-// PUBLIC ROUTES (no token required)
-// ============================================
-router.post('/register', register);      // POST /api/auth/register
-router.post('/login', login);            // POST /api/auth/login
-router.post('/forgot-password', forgotPassword); // POST /api/auth/forgot-password
-
-// ============================================
-// PROTECTED ROUTES (token required)
-// ============================================
-router.get('/me', authMiddleware, getProfile); // GET /api/auth/me
+router.post('/signup', signup);
+router.post('/login', login);
+router.post('/forgot-password', forgotPassword);
+router.post('/verify-otp', verifyOtp);
+router.post('/reset-password', resetPassword);
+router.get('/me', authMiddleware, getMe);
 
 export default router;

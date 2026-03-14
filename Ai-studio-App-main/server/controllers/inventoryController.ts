@@ -1,10 +1,9 @@
-import { Response } from 'express';
+import { Response, Request } from 'express';
 import pool from '../config/db.js';
 import { AuthRequest } from '../middleware/authMiddleware.js';
 
 // ============================================
 // GET /api/inventory
-// Protected — returns all stock/inventory items
 // ============================================
 export async function getInventory(req: AuthRequest, res: Response) {
   try {
@@ -15,6 +14,7 @@ export async function getInventory(req: AuthRequest, res: Response) {
       FROM stock s
       JOIN products p ON s.product_id = p.id
       JOIN locations l ON s.location_id = l.id
+      WHERE s.quantity != 0
       ORDER BY p.name
     `);
 
@@ -23,320 +23,154 @@ export async function getInventory(req: AuthRequest, res: Response) {
       inventory: result.rows.map(row => ({
         id: row.id,
         quantity: row.quantity,
-        product: {
-          id: row.product_id,
-          name: row.product_name,
-          sku: row.sku,
-          category: row.category,
-          uom: row.uom,
-        },
-        location: {
-          id: row.location_id,
-          name: row.location_name,
-          code: row.location_code,
-        },
+        product: { id: row.product_id, name: row.product_name, sku: row.sku, category: row.category, uom: row.uom },
+        location: { id: row.location_id, name: row.location_name, code: row.location_code },
       })),
     });
   } catch (err: any) {
-    console.error('❌ Get inventory error:', err.message);
     return res.status(500).json({ error: 'Failed to fetch inventory' });
   }
 }
 
 // ============================================
-// POST /api/inventory
-// Protected — adds stock entry
+// DASHBOARD STATS
 // ============================================
-export async function addInventory(req: AuthRequest, res: Response) {
-  const { productId, locationId, quantity } = req.body;
-
+export async function getDashboardStats(req: AuthRequest, res: Response) {
   try {
-    if (!productId || !locationId || quantity === undefined) {
-      return res.status(400).json({ error: 'productId, locationId, and quantity are required.' });
-    }
+    const totalProducts = await pool.query('SELECT COUNT(*) FROM products');
+    const lowStock = await pool.query('SELECT COUNT(DISTINCT product_id) FROM stock WHERE quantity < 10');
+    const pendingReceipts = await pool.query("SELECT COUNT(*) FROM operations WHERE type='receipt' AND status!='done'");
+    const pendingDeliveries = await pool.query("SELECT COUNT(*) FROM operations WHERE type='delivery' AND status!='done'");
 
-    const result = await pool.query(
-      `INSERT INTO stock (product_id, location_id, quantity)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (product_id, location_id)
-       DO UPDATE SET quantity = stock.quantity + $3
-       RETURNING *`,
-      [productId, locationId, quantity]
-    );
-
-    const row = result.rows[0];
-    return res.status(201).json({
-      message: 'Inventory updated successfully',
-      stock: {
-        id: row.id,
-        productId: row.product_id,
-        locationId: row.location_id,
-        quantity: row.quantity,
-      },
+    return res.json({
+      totalProducts: parseInt(totalProducts.rows[0].count),
+      lowStock: parseInt(lowStock.rows[0].count),
+      pendingReceipts: parseInt(pendingReceipts.rows[0].count),
+      pendingDeliveries: parseInt(pendingDeliveries.rows[0].count),
     });
-  } catch (err: any) {
-    console.error('❌ Add inventory error:', err.message);
-    return res.status(500).json({ error: 'Failed to update inventory' });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to fetch stats' });
   }
 }
 
 // ============================================
-// GET /api/products
-// Protected — returns all products
+// PRODUCT CRUD
 // ============================================
 export async function getProducts(req: AuthRequest, res: Response) {
   try {
     const result = await pool.query('SELECT * FROM products ORDER BY created_at DESC');
-    return res.json(result.rows.map(row => ({
-      id: row.id,
-      name: row.name,
-      sku: row.sku,
-      category: row.category,
-      uom: row.uom,
-      description: row.description,
-      active: row.active,
-    })));
+    return res.json(result.rows);
   } catch (err: any) {
-    console.error('❌ List products error:', err.message);
     return res.status(500).json({ error: 'Failed to fetch products' });
   }
 }
 
-// ============================================
-// POST /api/products
-// Protected — creates a new product
-// ============================================
+export async function getProduct(req: AuthRequest, res: Response) {
+  try {
+    const result = await pool.query('SELECT * FROM products WHERE id = $1', [req.params.id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Product not found' });
+    return res.json(result.rows[0]);
+  } catch (err) {
+    return res.status(500).json({ error: 'Database error' });
+  }
+}
+
 export async function createProduct(req: AuthRequest, res: Response) {
-  const { name, sku, category, uom, description, active } = req.body;
+  const { name, sku, category, uom, description, reorderLevel } = req.body;
   try {
-    if (!name || !sku) {
-      return res.status(400).json({ error: 'name and sku are required.' });
-    }
-
     const result = await pool.query(
-      `INSERT INTO products (name, sku, category, uom, description, active)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING *`,
-      [name, sku, category || 'General', uom || 'Units', description || '', active !== false]
+      `INSERT INTO products (name, sku, category, uom, description, reorder_level)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      [name, sku, category || 'General', uom || 'Units', description || '', reorderLevel || 10]
     );
-
-    const row = result.rows[0];
-    return res.status(201).json({
-      id: row.id,
-      name: row.name,
-      sku: row.sku,
-      category: row.category,
-      uom: row.uom,
-      description: row.description,
-      active: row.active,
-    });
+    return res.status(201).json(result.rows[0]);
   } catch (err: any) {
-    console.error('❌ Create product error:', err.message);
-    if (err.code === '23505') {
-      return res.status(400).json({ error: 'Product with this SKU already exists.' });
-    }
-    return res.status(500).json({ error: 'Failed to create product' });
+    return res.status(400).json({ error: err.code === '23505' ? 'SKU already exists' : 'Failed to create product' });
   }
 }
 
-// ============================================
-// GET /api/stock
-// Protected — returns raw stock data
-// ============================================
-export async function getStock(req: AuthRequest, res: Response) {
+export async function updateProduct(req: AuthRequest, res: Response) {
+  const { name, category, uom, description, reorderLevel, active } = req.body;
   try {
-    const result = await pool.query('SELECT * FROM stock');
-    return res.json(result.rows.map(row => ({
-      id: row.id,
-      productId: row.product_id,
-      locationId: row.location_id,
-      quantity: row.quantity,
-    })));
-  } catch (err: any) {
-    console.error('❌ List stock error:', err.message);
-    return res.status(500).json({ error: 'Failed to fetch stock' });
+    const result = await pool.query(
+      `UPDATE products SET name=$1, category=$2, uom=$3, description=$4, reorder_level=$5, active=$6
+       WHERE id=$7 RETURNING *`,
+      [name, category, uom, description, reorderLevel, active, req.params.id]
+    );
+    return res.json(result.rows[0]);
+  } catch (err) {
+    return res.status(500).json({ error: 'Update failed' });
   }
 }
 
 // ============================================
-// GET /api/warehouses
-// Protected — returns all warehouses
-// ============================================
-export async function getWarehouses(req: AuthRequest, res: Response) {
-  try {
-    const result = await pool.query('SELECT * FROM warehouses ORDER BY name');
-    return res.json(result.rows.map(row => ({
-      id: row.id,
-      name: row.name,
-      code: row.code,
-      address: row.address,
-    })));
-  } catch (err: any) {
-    console.error('❌ List warehouses error:', err.message);
-    return res.status(500).json({ error: 'Failed to fetch warehouses' });
-  }
-}
-
-// ============================================
-// GET /api/locations
-// Protected — returns all locations
-// ============================================
-export async function getLocations(req: AuthRequest, res: Response) {
-  try {
-    const result = await pool.query('SELECT * FROM locations ORDER BY name');
-    return res.json(result.rows.map(row => ({
-      id: row.id,
-      name: row.name,
-      code: row.code,
-      warehouseId: row.warehouse_id,
-      type: row.type,
-    })));
-  } catch (err: any) {
-    console.error('❌ List locations error:', err.message);
-    return res.status(500).json({ error: 'Failed to fetch locations' });
-  }
-}
-
-// ============================================
-// GET /api/move-history
-// Protected — returns move history
-// ============================================
-export async function getMoveHistory(req: AuthRequest, res: Response) {
-  try {
-    const result = await pool.query('SELECT * FROM move_history ORDER BY timestamp DESC');
-    return res.json(result.rows.map(row => ({
-      id: row.id,
-      operationId: row.operation_id,
-      productId: row.product_id,
-      fromLocationId: row.from_location_id,
-      toLocationId: row.to_location_id,
-      quantity: row.quantity,
-      timestamp: row.timestamp,
-    })));
-  } catch (err: any) {
-    console.error('❌ List move history error:', err.message);
-    return res.status(500).json({ error: 'Failed to fetch move history' });
-  }
-}
-
-// ============================================
-// GET /api/operations
-// Protected — returns operations, optionally filtered by type
+// OPERATIONS
 // ============================================
 export async function getOperations(req: AuthRequest, res: Response) {
   try {
     const { type } = req.query;
-    let queryText = 'SELECT * FROM operations';
-    const params: any[] = [];
-
+    let query = 'SELECT * FROM operations';
+    const params = [];
     if (type) {
-      queryText += ' WHERE type = $1';
+      query += ' WHERE type = $1';
       params.push(type);
     }
-    queryText += ' ORDER BY created_at DESC';
-
-    const result = await pool.query(queryText, params);
-    return res.json(result.rows.map(row => ({
-      id: row.id,
-      reference: row.reference,
-      type: row.type,
-      status: row.status,
-      sourceLocationId: row.source_location_id,
-      destLocationId: row.dest_location_id,
-      contact: row.contact,
-      scheduledDate: row.scheduled_date,
-      responsibleUid: row.responsible_uid,
-      createdAt: row.created_at,
-    })));
-  } catch (err: any) {
-    console.error('❌ List operations error:', err.message);
+    query += ' ORDER BY created_at DESC';
+    const result = await pool.query(query, params);
+    return res.json(result.rows);
+  } catch (err) {
     return res.status(500).json({ error: 'Failed to fetch operations' });
   }
 }
 
-// ============================================
-// POST /api/operations
-// Protected — creates a new operation with items
-// ============================================
 export async function createOperation(req: AuthRequest, res: Response) {
   const { reference, type, contact, scheduledDate, sourceLocationId, destLocationId, items } = req.body;
-
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-
-    const opResult = await client.query(
+    const opRes = await client.query(
       `INSERT INTO operations (reference, type, status, source_location_id, dest_location_id, contact, scheduled_date, responsible_uid)
-       VALUES ($1, $2, 'draft', $3, $4, $5, $6, $7)
-       RETURNING *`,
-      [reference, type, sourceLocationId || null, destLocationId || null, contact || null, scheduledDate || null, req.user!.id]
+       VALUES ($1, $2, 'draft', $3, $4, $5, $6, $7) RETURNING *`,
+      [reference || `${type.toUpperCase()}-${Date.now()}`, type, sourceLocationId, destLocationId, contact, scheduledDate, req.user!.id]
     );
-
-    const operation = opResult.rows[0];
-
-    if (items && items.length > 0) {
-      for (const item of items) {
-        await client.query(
-          `INSERT INTO operation_items (operation_id, product_id, quantity) VALUES ($1, $2, $3)`,
-          [operation.id, item.productId, item.quantity]
-        );
-      }
+    const op = opRes.rows[0];
+    for (const item of items) {
+      await client.query('INSERT INTO operation_items (operation_id, product_id, quantity) VALUES ($1, $2, $3)', [op.id, item.productId, item.quantity]);
     }
-
     await client.query('COMMIT');
-
-    return res.status(201).json({
-      id: operation.id,
-      reference: operation.reference,
-      type: operation.type,
-      status: operation.status,
-      sourceLocationId: operation.source_location_id,
-      destLocationId: operation.dest_location_id,
-      contact: operation.contact,
-      scheduledDate: operation.scheduled_date,
-      responsibleUid: operation.responsible_uid,
-      createdAt: operation.created_at,
-    });
-  } catch (err: any) {
+    return res.status(201).json(op);
+  } catch (err) {
     await client.query('ROLLBACK');
-    console.error('❌ Create operation error:', err.message);
     return res.status(500).json({ error: 'Failed to create operation' });
   } finally {
     client.release();
   }
 }
 
-// ============================================
-// POST /api/operations/:id/validate
-// Protected — validates operation and updates stock
-// ============================================
 export async function validateOperation(req: AuthRequest, res: Response) {
   const { id } = req.params;
-
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const opRes = await client.query('SELECT * FROM operations WHERE id = $1', [id]);
+    if (opRes.rows.length === 0) throw new Error('Operation not found');
+    const op = opRes.rows[0];
+    if (op.status === 'done') throw new Error('Operation already finalized');
 
-    const opResult = await client.query('SELECT * FROM operations WHERE id = $1', [id]);
-    if (opResult.rows.length === 0) {
-      return res.status(404).json({ error: 'Operation not found' });
-    }
-    const op = opResult.rows[0];
+    const items = await client.query('SELECT * FROM operation_items WHERE operation_id = $1', [id]);
 
-    if (op.status === 'done') {
-      return res.status(400).json({ error: 'Operation already validated' });
-    }
-
-    const itemsResult = await client.query('SELECT * FROM operation_items WHERE operation_id = $1', [id]);
-
-    for (const item of itemsResult.rows) {
+    for (const item of items.rows) {
+      // 1. Check stock availability for outputs (Delivery/Transfer)
       if (op.source_location_id) {
-        await client.query(
-          `INSERT INTO stock (product_id, location_id, quantity) VALUES ($1, $2, -$3)
-           ON CONFLICT (product_id, location_id) DO UPDATE SET quantity = stock.quantity - $3`,
-          [item.product_id, op.source_location_id, item.quantity]
-        );
+        const stockRes = await client.query('SELECT quantity FROM stock WHERE product_id=$1 AND location_id=$2', [item.product_id, op.source_location_id]);
+        const currentQty = stockRes.rows[0]?.quantity || 0;
+        if (currentQty < item.quantity) {
+          throw new Error(`Insufficient stock for product ${item.product_id}. Available: ${currentQty}, Needed: ${item.quantity}`);
+        }
+        await client.query('UPDATE stock SET quantity = quantity - $1 WHERE product_id=$2 AND location_id=$3', [item.quantity, item.product_id, op.source_location_id]);
       }
+
+      // 2. Add stock for inputs (Receipt/Transfer/Adjustment)
       if (op.dest_location_id) {
         await client.query(
           `INSERT INTO stock (product_id, location_id, quantity) VALUES ($1, $2, $3)
@@ -344,72 +178,119 @@ export async function validateOperation(req: AuthRequest, res: Response) {
           [item.product_id, op.dest_location_id, item.quantity]
         );
       }
+
+      // 3. Ledger entry
       await client.query(
         `INSERT INTO move_history (operation_id, product_id, from_location_id, to_location_id, quantity)
          VALUES ($1, $2, $3, $4, $5)`,
-        [id, item.product_id, op.source_location_id || null, op.dest_location_id || null, item.quantity]
+        [id, item.product_id, op.source_location_id, op.dest_location_id, item.quantity]
       );
     }
 
     await client.query('UPDATE operations SET status = $1 WHERE id = $2', ['done', id]);
     await client.query('COMMIT');
-
-    return res.json({ message: 'Operation validated successfully' });
+    return res.json({ message: 'Success' });
   } catch (err: any) {
     await client.query('ROLLBACK');
-    console.error('❌ Validate operation error:', err.message);
-    return res.status(500).json({ error: 'Failed to validate operation' });
+    return res.status(400).json({ error: err.message });
   } finally {
     client.release();
   }
 }
 
 // ============================================
-// POST /api/seed
-// Protected (admin only) — seeds demo data
+// STOCK ADJUSTMENT
 // ============================================
+export async function createAdjustment(req: AuthRequest, res: Response) {
+  const { productId, locationId, countedQuantity, reason } = req.body;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    
+    // 1. Get current stock
+    const stockRes = await client.query(
+      'SELECT quantity FROM stock WHERE product_id = $1 AND location_id = $2',
+      [productId, locationId]
+    );
+    const currentQty = stockRes.rows[0]?.quantity || 0;
+    const diff = countedQuantity - currentQty;
+
+    if (diff === 0) {
+      return res.json({ message: 'No adjustment needed. Count matches system.' });
+    }
+
+    // 2. Create adjustment operation
+    const opRes = await client.query(
+      `INSERT INTO operations (reference, type, status, source_location_id, dest_location_id, contact, responsible_uid)
+       VALUES ($1, $2, 'draft', $3, $4, $5, $6) RETURNING *`,
+      [
+        `ADJ-${Date.now().toString().slice(-4)}`,
+        'adjustment',
+        diff < 0 ? locationId : null,
+        diff > 0 ? locationId : null,
+        reason || 'Cycle Count',
+        req.user!.id
+      ]
+    );
+    const op = opRes.rows[0];
+
+    // 3. Add item (store absolute diff as quantity)
+    await client.query(
+      'INSERT INTO operation_items (operation_id, product_id, quantity) VALUES ($1, $2, $3)',
+      [op.id, productId, Math.abs(diff)]
+    );
+
+    await client.query('COMMIT');
+    
+    // 4. Validate immediately to apply changes
+    req.params.id = op.id;
+    return validateOperation(req, res);
+  } catch (err: any) {
+    await client.query('ROLLBACK');
+    return res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+}
+
+// ============================================
+// HELPERS
+// ============================================
+export async function getStock(req: AuthRequest, res: Response) {
+  const resu = await pool.query('SELECT * FROM stock');
+  res.json(resu.rows);
+}
+export async function getWarehouses(req: AuthRequest, res: Response) {
+  const resu = await pool.query('SELECT * FROM warehouses');
+  res.json(resu.rows);
+}
+export async function getLocations(req: AuthRequest, res: Response) {
+  const resu = await pool.query('SELECT * FROM locations');
+  res.json(resu.rows);
+}
+export async function getMoveHistory(req: AuthRequest, res: Response) {
+  const resu = await pool.query('SELECT * FROM move_history ORDER BY timestamp DESC');
+  res.json(resu.rows);
+}
 export async function seedDemoData(req: AuthRequest, res: Response) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-
-    const wh1 = await client.query(
-      `INSERT INTO warehouses (name, code, address) VALUES ($1, $2, $3) RETURNING id`,
-      ['Main Warehouse', 'WH-MAIN', '123 Industrial Way']
-    );
-    const wh2 = await client.query(
-      `INSERT INTO warehouses (name, code, address) VALUES ($1, $2, $3) RETURNING id`,
-      ['Secondary Hub', 'WH-HUB', '456 Logistics Blvd']
-    );
-
-    await client.query(
-      `INSERT INTO locations (name, code, warehouse_id, type) VALUES ($1, $2, $3, $4)`,
-      ['Shelf A1', 'A1', wh1.rows[0].id, 'internal']
-    );
-    await client.query(
-      `INSERT INTO locations (name, code, warehouse_id, type) VALUES ($1, $2, $3, $4)`,
-      ['Shelf B2', 'B2', wh1.rows[0].id, 'internal']
-    );
-
-    await client.query(
-      `INSERT INTO products (name, sku, category, uom, description, active) VALUES ($1, $2, $3, $4, $5, $6)`,
-      ['Steel Rods', 'SR-001', 'Raw Material', 'kg', 'High grade steel rods', true]
-    );
-    await client.query(
-      `INSERT INTO products (name, sku, category, uom, description, active) VALUES ($1, $2, $3, $4, $5, $6)`,
-      ['Aluminum Sheets', 'AS-005', 'Raw Material', 'm2', '2mm aluminum sheets', true]
-    );
-
+    const wh1 = await client.query(`INSERT INTO warehouses (name, code, address) VALUES ($1, $2, $3) RETURNING id`, ['Main Warehouse', 'WH-MAIN', '123 Industrial Way']);
+    await client.query(`INSERT INTO locations (name, code, warehouse_id, type) VALUES ($1, $2, $3, $4)`, ['Shelf A1', 'A1', wh1.rows[0].id, 'internal']);
+    await client.query(`INSERT INTO products (name, sku, category, uom, description, reorder_level) VALUES ($1, $2, $3, $4, $5, $6)`, ['Steel Rods', 'SR-001', 'Raw Material', 'kg', 'High grade steel rods', 10]);
     await client.query('COMMIT');
     return res.json({ message: 'Demo data seeded successfully' });
   } catch (err: any) {
     await client.query('ROLLBACK');
-    console.error('❌ Seed error:', err.message);
-    if (err.code === '23505') {
-      return res.status(400).json({ error: 'Demo data already exists. Duplicate entries found.' });
-    }
-    return res.status(500).json({ error: 'Failed to seed demo data' });
+    return res.status(400).json({ error: 'Seed failed or already seeded' });
   } finally {
     client.release();
   }
+}
+
+export async function addInventory(req: AuthRequest, res: Response) {
+  const { productId, locationId, quantity } = req.body;
+  await pool.query(`INSERT INTO stock (product_id, location_id, quantity) VALUES ($1, $2, $3) ON CONFLICT(product_id, location_id) DO UPDATE SET quantity = stock.quantity + $3`, [productId, locationId, quantity]);
+  res.json({ success: true });
 }
